@@ -7,7 +7,7 @@ Bản minh họa Python có hai phân hệ khách hàng/nhân viên; không phê
 Theo lựa chọn của Tín, lấy các mục **1, 2, 3, 5, 11** từ phạm vi đánh giá nhánh `vanh` tại `d91cbed`/`ef1a413`. Chức năng Gradio được chuyển sang portal FastAPI và SQLite hiện tại, không hợp nhất toàn bộ nhánh.
 
 - Đăng nhập nhân viên để xem dashboard theo trạng thái/mức cảnh báo, hàng đợi và hồ sơ được giao. Không bao gồm nháp riêng của khách hàng hoặc hồ sơ giao cho nhân viên khác.
-- Tìm theo mã hồ sơ hoặc tên khách hàng đã tiếp nhận (hỗ trợ không dấu), lọc trạng thái và mức cảnh báo. Nhận hồ sơ để xem chi tiết; giữ chat và cuộc gọi hiện có.
+- Tìm theo mã hồ sơ hoặc tên khách hàng đã tiếp nhận (hỗ trợ không dấu), lọc trạng thái, mức cảnh báo và khoảng ngày cập nhật theo UTC+7. Danh sách và CSV sắp xếp hồ sơ cập nhật mới nhất trước. Nhận hồ sơ để xem chi tiết; giữ chat và cuộc gọi hiện có.
 - Khi đang xem xét, nhập phản hồi rồi chọn **Yêu cầu bổ sung**, **Duyệt hồ sơ**, **Từ chối hồ sơ** hoặc **Kết thúc tư vấn**. Duyệt/từ chối có xác nhận, lưu lịch sử đúng tài khoản nhân viên và thông báo cho khách. Đây không phải phê duyệt mở tài khoản ngân hàng.
 - **Xuất CSV theo bộ lọc** tải các hồ sơ trong phạm vi được xem, có UTF-8 BOM để đọc tiếng Việt trong Excel. Không xuất ảnh, số định danh hoặc nội dung trò chuyện. Hồ sơ chưa tiếp nhận không lộ tên khách hàng.
 - Mục 11: điểm so khớp gốc phải **trên 70%**, giao diện hiển thị trực tiếp điểm gốc. Đúng ngưỡng vẫn không đạt. Đây là thay đổi quy tắc bản thực hành theo lựa chọn của Tín, không phải huấn luyện lại hoặc kiểm chứng độ chính xác mô hình. Kết quả đã lưu không tự tính lại; cần so khớp lại để áp dụng cho kết quả cũ. Vẫn hiển thị kết quả và đợi khách bấm **Tiếp tục**.
@@ -60,11 +60,24 @@ Khách chỉ được sang Chân dung sau khi xác nhận thông tin. Quay lại
 - `GET /api/questionnaire` cung cấp nội dung, mã câu, nhóm, trọng số, tự luận và nhắc bảo mật. Khi gửi hành động `risk`, truyền `questionnaire_version`, mảng `answers` đúng thứ tự catalog và `essays` dạng `{ "T2": "..." }`. Máy chủ tự tính toàn bộ điểm/mức; từ chối thiếu câu, phiên bản sai, tự luận quá dài hoặc không đúng hoàn cảnh.
 - T1 hiện khi cả 7 câu Không; T2 khi H1.1/H1.2 Có; T3 khi H2.1/H2.2 Có; T4 khi H3.1/H3.2/H3.3 Có. Nhiều hoàn cảnh hiện đồng thời T2–T4 và ẩn T1. Khi một ô bị ẩn, nội dung cũ của ô đó được bỏ.
 - Mỗi mức có giải thích và câu xác nhận riêng. Nút nộp bị khóa đến khi tích xác nhận. Mức Cao có thêm lựa chọn hủy yêu cầu; hủy cũng lưu xác nhận. Không tự mở tài khoản hoặc tự kết luận gian lận.
-- Bản nộp lưu phiên bản câu hỏi, từng câu trả lời/điểm, các mô tả tự luận, thời điểm/người xác nhận và nguyên văn nội dung đã xác nhận. Nhân viên được giao xem được thông tin này. Hàng đợi chỉ lộ mức cảnh báo cùng metadata hồ sơ, ưu tiên Cao rồi Trung bình rồi Thấp.
+- Bản nộp lưu phiên bản câu hỏi, từng câu trả lời/điểm, các mô tả tự luận, thời điểm/người xác nhận và nguyên văn nội dung đã xác nhận. Nhân viên được giao xem được thông tin này. Hàng đợi chỉ lộ mức cảnh báo cùng metadata hồ sơ, sắp xếp theo thời gian cập nhật mới nhất; có bộ lọc mức cảnh báo riêng.
 - Nháp cũ 5 câu phải làm lại bước Cảnh báo trước khi nộp; các bản đã nộp cũ vẫn được giữ. Báo cáo kiểm tra JSON tải về không chứa tự luận; tự luận chỉ có trong chi tiết hồ sơ có phân quyền.
-- Đã có chat, gọi thoại/video và dashboard trong portal. Thanh toán sandbox và kiểm tra mã băm toàn vẹn lúc nộp của Tùng tiếp tục để riêng, chưa nghiệm thu tích hợp.
+- Đã có chat, gọi thoại/video và dashboard trong portal. Thanh toán VNPay Sandbox đã tích hợp; kiểm tra mã băm toàn vẹn hồ sơ vẫn để riêng.
 
 ## Chạy
+### Thanh toán sau khi nhân viên duyệt (mô phỏng / VNPay Sandbox)
+- Khách hoàn thành 5 bước eKYC, xác nhận cảnh báo rồi bấm **Gửi hồ sơ**, không thanh toán ở bước này.
+- Nhân viên tiếp nhận, thẩm định và duyệt hồ sơ. Chỉ khi được duyệt, hồ sơ chuyển sang **Chờ thanh toán** và khách nhận thông báo.
+- Khách mở chi tiết hồ sơ đã duyệt và bấm **Thanh toán 10.000 VNĐ**. Khi chưa cấu hình VNPay, giao diện hiển thị **ChủVí Bank** và chỉ tạo QR sau khi bắt đầu giao dịch. QR mở form Sandbox riêng có thông tin tài khoản thử nghiệm, số tiền và nút xác nhận. Chỉ mở form không đổi trạng thái; xác nhận trên form thì hồ sơ tự cập nhật. Không sử dụng tiền thật.
+- Khi chạy bằng `portal.py`, nếu phát hiện địa chỉ IPv4 mạng riêng, trang checkout được phục vụ trên địa chỉ đó ở cổng kế tiếp (mặc định 7862). Điện thoại cần cùng Wi-Fi và kết nối LAN đến máy tính. Chỉ trang thanh toán với mã giao dịch ngẫu nhiên được mở qua LAN, portal hồ sơ vẫn chạy localhost. Nếu không có LAN, dùng nút **Mở trang thanh toán** trên cùng máy.
+- Sau khi xác nhận thành công, checkout trên máy tính có nút **Quay lại ChủVí** mở đúng hồ sơ. Trên điện thoại, trang hướng dẫn quay lại ChủVí trên máy tính; portal không được mở qua LAN.
+- Sao chép `.env.example` thành `.env` và điền `VNPAY_TMN_CODE` cùng `VNPAY_HASH_SECRET` do môi trường VNPay Sandbox cấp.
+- Đặt `CHUVI_PUBLIC_BASE_URL` là địa chỉ công khai có thể truy cập lại VNPay (không dùng HTTP công khai khi triển khai thực; dùng HTTPS).
+- Khi có cấu hình VNPay Sandbox, cửa sổ thanh toán VNPay mở riêng; chế độ mô phỏng nội bộ bị tắt.
+- Giao dịch có hạn 15 phút. Nếu hết hạn hoặc thất bại, hồ sơ vẫn **Chờ thanh toán** và có thể thử lại bằng mã giao dịch mới. Thanh toán thành công chuyển hồ sơ sang **Hoàn tất hồ sơ** và thông báo cho khách cùng nhân viên phụ trách.
+- Callback `vnpay/return` và `vnpay/ipn` xác thực chữ ký, số tiền và mã giao dịch. Cập nhật thanh toán và hoàn tất nằm trong cùng giao dịch SQLite; callback gửi lặp không tạo sự kiện hoặc thông báo trùng. Hồ sơ chưa duyệt hoặc bị từ chối không được thanh toán.
+- Thanh toán sandbox chỉ mô phỏng dịch vụ và không phê duyệt, không mở tài khoản ngân hàng hoặc ghi nhận dòng tiền thật.
+
 1. Chạy `CHAY_DEMO.bat` hoặc Ctrl+Shift+B trong VS Code. Trang mới mở tại **http://127.0.0.1:7861** (có thể đổi bằng `CHUVI_PORT`).
 2. Chọn **Đăng ký khách hàng**, tự đặt tên đăng nhập và mật khẩu ít nhất 10 ký tự.
 3. Để thử phân hệ nhân viên, đăng nhập bằng **nhanvien** với mật khẩu **123456**.
@@ -140,7 +153,7 @@ Thông báo và danh sách tự cập nhật mỗi 10 giây; bấm **Làm mới*
 ## Chế độ email của bản Gradio cũ
 `start_with_email.py` được giữ để đối chiếu bản cũ ở cổng 7860. Đây là giao diện Gradio cũ, không dùng tài khoản, phân quyền hay SQLite mới. Không dùng đường khởi chạy này khi thuyết trình phân hệ mở rộng. Không nhập mật khẩu Gmail để chạy bản mới: nộp hồ sơ và thông báo mới hoạt động hoàn toàn trong hệ thống.
 
-Mã gửi SMTP cũ không được gọi khi nộp qua portal mới. Chat và dashboard dùng API/SQLite của portal; thanh toán sandbox và mã băm phát hiện thay đổi nội dung hồ sơ chưa được tích hợp.
+Mã gửi SMTP cũ không được gọi khi nộp qua portal mới. Chat và dashboard dùng API/SQLite của portal; mã băm phát hiện thay đổi nội dung hồ sơ chưa được tích hợp.
 
 ## Kiểm thử
 Kịch bản, dữ liệu đầu vào/kết quả mong đợi và hướng dẫn bàn giao giao diện: [KICH_BAN_KIEM_THU.md](KICH_BAN_KIEM_THU.md). Bộ 7 câu hiện tại: [samples/canh_bao_hoan_canh.json](samples/canh_bao_hoan_canh.json). Bộ 5 câu của bản Gradio cũ: [samples/kich_ban_mau.json](samples/kich_ban_mau.json). Kết quả chạy và giới hạn: [KET_QUA_KIEM_THU.md](KET_QUA_KIEM_THU.md).

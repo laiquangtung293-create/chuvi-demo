@@ -11,8 +11,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 STATUSES = {'draft':'Nháp', 'submitted':'Đã gửi', 'in_review':'Đang xem xét',
-            'needs_info':'Cần bổ sung', 'approved':'Đã duyệt hồ sơ', 'rejected':'Đã từ chối',
+            'needs_info':'Cần bổ sung', 'approved':'Chờ thanh toán', 'completed':'Hoàn tất hồ sơ', 'rejected':'Đã từ chối',
             'closed':'Đã có kết quả', 'withdrawn':'Đã rút'}
+PAYMENT_TTL_SECONDS = 15 * 60
 
 class CaseError(ValueError):
     def __init__(self, message, status=400):
@@ -55,6 +56,16 @@ class CaseStore:
             CREATE TABLE IF NOT EXISTS assets(
               id TEXT PRIMARY KEY, profile_id TEXT NOT NULL REFERENCES profiles(id),
               filename TEXT NOT NULL, created REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS payments(
+              id TEXT PRIMARY KEY, profile_id TEXT NOT NULL REFERENCES profiles(id),
+              txn_ref TEXT NOT NULL UNIQUE, amount INTEGER NOT NULL,
+              status TEXT NOT NULL DEFAULT 'pending',
+              transaction_no TEXT NOT NULL DEFAULT '', bank_code TEXT NOT NULL DEFAULT '',
+              response_code TEXT NOT NULL DEFAULT '', pay_date TEXT NOT NULL DEFAULT '',
+              created REAL NOT NULL, updated REAL NOT NULL,
+              expires_at REAL,
+              submit_revision INTEGER, submit_agreed INTEGER NOT NULL DEFAULT 0,
+              submit_acknowledged REAL);
             CREATE INDEX IF NOT EXISTS profile_owner ON profiles(owner_id);
             CREATE INDEX IF NOT EXISTS notification_user ON notifications(user_id,created);
             CREATE TABLE IF NOT EXISTS conversations(
@@ -75,6 +86,22 @@ class CaseStore:
             # Existing drafts stay visible; new editing sessions require explicit save.
             if 'draft_saved' not in {r['name'] for r in c.execute('PRAGMA table_info(profiles)')}:
                 c.execute('ALTER TABLE profiles ADD COLUMN draft_saved INTEGER NOT NULL DEFAULT 1')
+            payment_columns={r['name'] for r in c.execute('PRAGMA table_info(payments)')}
+            if 'submit_revision' not in payment_columns:
+                c.execute('ALTER TABLE payments ADD COLUMN submit_revision INTEGER')
+            if 'submit_agreed' not in payment_columns:
+                c.execute('ALTER TABLE payments ADD COLUMN submit_agreed INTEGER NOT NULL DEFAULT 0')
+            if 'submit_acknowledged' not in payment_columns:
+                c.execute('ALTER TABLE payments ADD COLUMN submit_acknowledged REAL')
+            if 'expires_at' not in payment_columns:
+                c.execute('ALTER TABLE payments ADD COLUMN expires_at REAL')
+            if 'provider' not in payment_columns:
+                c.execute("ALTER TABLE payments ADD COLUMN provider TEXT NOT NULL DEFAULT 'vnpay'")
+            if 'checkout_token' not in payment_columns:
+                c.execute('ALTER TABLE payments ADD COLUMN checkout_token TEXT')
+            c.execute('CREATE UNIQUE INDEX IF NOT EXISTS payment_checkout_token ON payments(checkout_token)')
+            c.execute('UPDATE payments SET expires_at=created+? WHERE expires_at IS NULL',
+                      (PAYMENT_TTL_SECONDS,))
 
     @contextmanager
     def connection(self):
@@ -157,6 +184,27 @@ class CaseStore:
         c.execute('INSERT INTO events VALUES(?,?,?,?,?,?)',
                   (uuid.uuid4().hex,pid,user['id'],kind,note,time.time()))
 
+    def _expire_pending_payments(self,c,pid,now):
+        rows=c.execute('''SELECT p.id,pr.owner_id FROM payments p
+                          JOIN profiles pr ON pr.id=p.profile_id
+                          WHERE p.profile_id=? AND p.status='pending' AND p.expires_at<=?''',
+                       (pid,now)).fetchall()
+        for row in rows:
+            c.execute("UPDATE payments SET status='expired',updated=? WHERE id=?",
+                      (now,row['id']))
+            self.event(c,pid,{'id':row['owner_id']},'payment_expired',
+                        'Hết thời hạn thanh toán 15 phút; giao dịch có thể được thử lại.')
+
+    @staticmethod
+    def _paid_before_expiry(expires_at,pay_date):
+        from datetime import datetime,timedelta,timezone
+        try:
+            paid_at=datetime.strptime(pay_date,'%Y%m%d%H%M%S').replace(
+                tzinfo=timezone(timedelta(hours=7))).timestamp()
+            return paid_at<=expires_at
+        except (TypeError,ValueError,OverflowError):
+            return False
+
     def notify(self,c,uid,pid,note):
         c.execute('INSERT INTO notifications VALUES(?,?,?,?,?,NULL)',
                   (uuid.uuid4().hex,uid,pid,note,time.time()))
@@ -203,7 +251,7 @@ class CaseStore:
             if row['revision']!=revision:
                 raise CaseError('Hồ sơ đã thay đổi ở nơi khác. Hãy tải lại trước khi hủy.',409)
             files=[r['filename'] for r in c.execute('SELECT filename FROM assets WHERE profile_id=?',(pid,))]
-            for table in ('assets','notifications','events'):
+            for table in ('assets','notifications','events','payments'):
                 c.execute(f'DELETE FROM {table} WHERE profile_id=?',(pid,))
             c.execute('DELETE FROM profiles WHERE id=?',(pid,))
             return files
@@ -224,7 +272,7 @@ class CaseStore:
             files=[]
             for pid in ids:
                 files.extend(r['filename'] for r in c.execute('SELECT filename FROM assets WHERE profile_id=?',(pid,)))
-                for table in ('assets','notifications','events','versions'):
+                for table in ('assets','notifications','events','versions','payments'):
                     c.execute(f'DELETE FROM {table} WHERE profile_id=?',(pid,))
                 c.execute('DELETE FROM profiles WHERE id=?',(pid,))
         return files
@@ -246,7 +294,7 @@ class CaseStore:
                 # Unassigned queue intentionally contains no identity or case answers.
                 rows=c.execute('''SELECT id,status,revision,version,updated,assigned_id,state_json,
                     (SELECT snapshot FROM versions WHERE profile_id=profiles.id AND version=profiles.version) AS latest_snapshot FROM profiles
-                    WHERE assigned_id=? OR (status='submitted' AND assigned_id IS NULL) ORDER BY updated DESC''',(user['id'],)).fetchall()
+                    WHERE assigned_id=? OR (status='submitted' AND assigned_id IS NULL) ORDER BY updated DESC,id DESC''',(user['id'],)).fetchall()
         results=[]
         for r in rows:
             item=dict(r)
@@ -260,60 +308,73 @@ class CaseStore:
                     if snapshot:
                         item['customer_name']=json.loads(snapshot).get('identity',{}).get('name') or ''
             results.append(item)
-        if user['role']=='staff':
-            results.sort(key=lambda r: ({'Cao':0,'Trung bình':1,'Thấp':2}.get(r['risk_level'],3),-r['updated']))
         return results
 
-    def submit(self,pid,user,revision,ack):
+    def _submission_snapshot(self,c,pid,user,revision,ack,acknowledged=None):
         import workflow
+        row=self._get(c,pid,user)
+        if user['role']!='customer':
+            raise CaseError('Chỉ chủ hồ sơ được nộp.',403)
+        if row['revision']!=revision:
+            raise CaseError('Hồ sơ đã đổi. Tải lại và đọc kết quả mới.',409)
+        if row['status'] not in ('draft','needs_info'):
+            raise CaseError('Không thể nộp ở trạng thái này.',409)
+        state=json.loads(row['state_json'])
+        if not (state.get('consent') and state.get('reviewed') and
+                (state.get('document') or {}).get('status')=='complete' and
+                workflow.matching_passes(state.get('matching')) and state.get('risk')):
+            raise CaseError('Cần hoàn thành các bước eKYC và đánh giá cảnh báo trước khi nộp.')
+        if ack is not True:
+            raise CaseError('Hãy xác nhận đã đọc kết quả và cảnh báo.')
+        if not workflow.has_read_safety_notice(state):
+            raise CaseError('Quay lại phần Cảnh báo để đọc và xác nhận các lưu ý an toàn trước khi gửi hồ sơ.')
+        assessment=state.get('risk_assessment') or {}
+        try:
+            checked=risk_rules.evaluate(assessment.get('answers'),assessment.get('essays'),assessment.get('version'))
+        except ValueError as exc:
+            raise CaseError('Cần hoàn thành bộ câu hỏi theo hoàn cảnh hiện tại trước khi nộp.') from exc
+        if checked != state['risk']:
+            raise CaseError('Kết quả cảnh báo đã thay đổi. Hãy tính lại và đọc cảnh báo mới.',409)
+        acknowledged=acknowledged or time.time()
+        acknowledgement={'at':acknowledged,'actor_id':user['id'],'action':'submit',
+            'rules_version':checked['rules_version'],'level':checked['level'],
+            'text':checked['acknowledgement_text'],'guidance':checked['guidance']}
+        fields=state['document']['fields']
+        number=str(fields.get('Số định danh',''))
+        snapshot={'identity':{'name':fields.get('Họ và tên'), 'date_of_birth':fields.get('Ngày sinh'),
+                              'id_number':number,'identifying_marks':(state['document'].get('back_fields') or {}).get('Đặc điểm nhận dạng') or 'Không có',
+                              'masked_id':'•'*max(0,len(number)-4)+number[-4:]},
+                  'answers':state['ui_answers'], 'assessment':assessment,
+                  'acknowledgement':acknowledgement,'safety_notice_ack':state['safety_notice_ack'],
+                  'analysis':workflow.public_report(state)}
+        return row,state,snapshot,acknowledged
+
+    def _submit_in_transaction(self,c,pid,user,revision,ack,acknowledged=None):
+        row=self._get(c,pid,user)
+        if user['role']!='customer':
+            raise CaseError('Chỉ chủ hồ sơ được nộp.',403)
+        if row['status']=='submitted':
+            return False
+        row,state,snapshot,acknowledged=self._submission_snapshot(
+            c,pid,user,revision,ack,acknowledged)
+        version=row['version']+1
+        c.execute('''INSERT INTO versions(profile_id,version,snapshot,warning,acknowledged)
+                     VALUES(?,?,?,?,?)''',
+                  (pid,version,encode(snapshot),state['risk']['guidance'],acknowledged))
+        c.execute("UPDATE profiles SET status='submitted',version=?,revision=revision+1,updated=? WHERE id=?",
+                  (version,time.time(),pid))
+        self.event(c,pid,user,'submitted',f'Khách đã đọc cảnh báo và gửi phiên bản {version}.')
+        self.notify(c,user['id'],pid,'Đã gửi hồ sơ. Đang chờ nhân viên xem xét.')
+        staff=c.execute("SELECT id FROM users WHERE role='staff'"+(' AND id=?' if row['assigned_id'] else ''),
+                        (row['assigned_id'],) if row['assigned_id'] else ()).fetchall()
+        for r in staff:
+            self.notify(c,r['id'],pid,'Có hồ sơ cần tiếp nhận hoặc xem xét lại.')
+        return True
+
+    def submit(self,pid,user,revision,ack):
         with self.connection() as c:
             c.execute('BEGIN IMMEDIATE')
-            row=self._get(c,pid,user)
-            if user['role']!='customer':
-                raise CaseError('Chỉ chủ hồ sơ được nộp.',403)
-            if row['status']=='submitted':
-                return  # Safe retry; no duplicate version/event.
-            if row['revision']!=revision:
-                raise CaseError('Hồ sơ đã đổi. Tải lại và đọc kết quả mới.',409)
-            if row['status'] not in ('draft','needs_info'):
-                raise CaseError('Không thể nộp ở trạng thái này.',409)
-            state=json.loads(row['state_json'])
-            if not (state.get('consent') and state.get('reviewed') and
-                    (state.get('document') or {}).get('status')=='complete' and
-                    workflow.matching_passes(state.get('matching')) and state.get('risk')):
-                raise CaseError('Cần hoàn thành các bước eKYC và đánh giá cảnh báo trước khi nộp.')
-            if ack is not True:
-                raise CaseError('Hãy xác nhận đã đọc kết quả và cảnh báo.')
-            if not workflow.has_read_safety_notice(state):
-                raise CaseError('Quay lại phần Cảnh báo để đọc và xác nhận các lưu ý an toàn trước khi gửi hồ sơ.')
-            assessment=state.get('risk_assessment') or {}
-            try:
-                checked=risk_rules.evaluate(assessment.get('answers'),assessment.get('essays'),assessment.get('version'))
-            except ValueError as exc:
-                raise CaseError('Cần hoàn thành bộ câu hỏi theo hoàn cảnh hiện tại trước khi nộp.') from exc
-            if checked != state['risk']:
-                raise CaseError('Kết quả cảnh báo đã thay đổi. Hãy tính lại và đọc cảnh báo mới.',409)
-            acknowledged=time.time()
-            acknowledgement={'at':acknowledged,'actor_id':user['id'],'action':'submit',
-                'rules_version':checked['rules_version'],'level':checked['level'],
-                'text':checked['acknowledgement_text'],'guidance':checked['guidance']}
-            fields=state['document']['fields']
-            number=str(fields.get('Số định danh',''))
-            snapshot={'identity':{'name':fields.get('Họ và tên'), 'date_of_birth':fields.get('Ngày sinh'),
-                                  'id_number':number,'identifying_marks':(state['document'].get('back_fields') or {}).get('Đặc điểm nhận dạng') or 'Không có',
-                                  'masked_id':'•'*max(0,len(number)-4)+number[-4:]},
-                      'answers':state['ui_answers'], 'assessment':assessment,
-                      'acknowledgement':acknowledgement,'safety_notice_ack':state['safety_notice_ack'],
-                      'analysis':workflow.public_report(state)}
-            version=row['version']+1
-            c.execute('INSERT INTO versions VALUES(?,?,?,?,?)',(pid,version,encode(snapshot),state['risk']['guidance'],acknowledged))
-            c.execute("UPDATE profiles SET status='submitted',version=?,revision=revision+1,updated=? WHERE id=?",(version,time.time(),pid))
-            self.event(c,pid,user,'submitted',f'Khách đã đọc cảnh báo và gửi phiên bản {version}.')
-            self.notify(c,user['id'],pid,'Đã gửi hồ sơ. Đang chờ nhân viên xem xét.')
-            staff=c.execute("SELECT id FROM users WHERE role='staff'"+(' AND id=?' if row['assigned_id'] else ''),
-                            (row['assigned_id'],) if row['assigned_id'] else ()).fetchall()
-            for r in staff:
-                self.notify(c,r['id'],pid,'Có hồ sơ cần tiếp nhận hoặc xem xét lại.')
+            self._submit_in_transaction(c,pid,user,revision,ack)
 
     def transition(self,pid,user,revision,action,note='',ack=False):
         note=note.strip()
@@ -329,7 +390,7 @@ class CaseStore:
             else:
                 row=self._get(c,pid,user)
                 if action=='withdraw':
-                    if user['role']!='customer' or row['status'] in ('closed','approved','rejected','withdrawn'):
+                    if user['role']!='customer' or row['status'] in ('closed','approved','completed','rejected','withdrawn'):
                         raise CaseError('Không thể rút hồ sơ này.',403)
                     target='withdrawn'
                 elif action in ('request_info','close','approve','reject'):
@@ -354,7 +415,10 @@ class CaseStore:
                       (target,user['id'] if action=='receive' else row['assigned_id'],note if action in ('close','approve','reject') else row['result'],time.time(),pid))
             text=note or STATUSES[target]
             self.event(c,pid,user,target,text)
-            self.notify(c,row['owner_id'],pid,STATUSES[target]+': '+text)
+            message=STATUSES[target]+': '+text
+            if action=='approve':
+                message+=' — Hồ sơ đã được duyệt. Bạn có thể thanh toán phí 10.000 VNĐ (Sandbox) để hoàn tất.'
+            self.notify(c,row['owner_id'],pid,message)
             if action=='withdraw' and row['assigned_id']:
                 self.notify(c,row['assigned_id'],pid,'Khách hàng đã rút hồ sơ.')
 
@@ -362,9 +426,14 @@ class CaseStore:
         row=self.get(pid,user)
         state=json.loads(row.pop('state_json'))
         with self.connection() as c:
+            self._expire_pending_payments(c,pid,time.time())
             row['events']=[dict(r) for r in c.execute('SELECT kind,note,created FROM events WHERE profile_id=? ORDER BY created',(pid,))]
             v=c.execute('SELECT snapshot FROM versions WHERE profile_id=? AND version=?',(pid,row['version'])).fetchone()
             row['snapshot']=json.loads(v['snapshot']) if v else None
+            payment=c.execute('''SELECT txn_ref,amount,status,transaction_no,bank_code,
+                                  response_code,pay_date,updated,expires_at,provider
+                                FROM payments WHERE profile_id=? ORDER BY created DESC LIMIT 1''',(pid,)).fetchone()
+            row['payment']=dict(payment) if payment else None
         row['acknowledgement']=state.get('acknowledgement') or (row['snapshot'] or {}).get('acknowledgement')
         if user['role']=='customer':
             import workflow
@@ -388,6 +457,137 @@ class CaseStore:
             row['draft']['document_previews']={side:f'/api/profiles/{pid}/document-preview/{side}?revision={row["revision"]}'
                                                for side in ('front','back') if document.get(side)}
         return row
+
+    def create_payment(self,pid,user,revision,agreed,provider='vnpay'):
+        with self.connection() as c:
+            c.execute('BEGIN IMMEDIATE')
+            row=self._get(c,pid,user)
+            if user['role']!='customer' or row['status']!='approved':
+                raise CaseError('Chỉ chủ hồ sơ đã được duyệt mới được thanh toán.',403)
+            if row['revision']!=revision:
+                raise CaseError('Hồ sơ đã thay đổi. Hãy tải lại.',409)
+            if not agreed or provider not in ('demo','vnpay'):
+                raise CaseError('Hãy xác nhận thanh toán.')
+            now=time.time()
+            self._expire_pending_payments(c,pid,now)
+            # Preserve older successful sandbox receipts so migrated profiles are not charged twice.
+            paid=c.execute("SELECT * FROM payments WHERE profile_id=? AND status='success' ORDER BY created DESC LIMIT 1",(pid,)).fetchone()
+            if paid:
+                self._complete_paid_profile(c,row,user)
+                return dict(paid)
+            existing=c.execute('''SELECT * FROM payments
+                                   WHERE profile_id=? ORDER BY created DESC LIMIT 1''',(pid,)).fetchone()
+            if existing and existing['status']=='pending' and existing['provider']==provider and existing['submit_revision']==revision:
+                return dict(existing)
+            if existing and existing['status']=='pending':
+                c.execute("UPDATE payments SET status='expired',updated=? WHERE id=?",(now,existing['id']))
+            txn_ref='CV'+time.strftime('%Y%m%d%H%M%S')+secrets.token_hex(4).upper()
+            payment_id=uuid.uuid4().hex
+            c.execute('''INSERT INTO payments
+                         (id,profile_id,txn_ref,amount,status,transaction_no,bank_code,
+                          response_code,pay_date,created,updated,expires_at,submit_revision,
+                          submit_agreed,submit_acknowledged,provider)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                      (payment_id,pid,txn_ref,10000,'pending','', '', '', '',now,now,
+                       now+PAYMENT_TTL_SECONDS,revision,1,now,provider))
+            payment=c.execute('SELECT * FROM payments WHERE txn_ref=?',(txn_ref,)).fetchone()
+            self.event(c,pid,user,'payment_pending','Tạo giao dịch thanh toán sandbox 10.000 VNĐ.')
+            return dict(payment)
+
+    def _complete_paid_profile(self,c,row,user):
+        if row['status']!='approved':
+            return False
+        pid=row['id']
+        c.execute("UPDATE profiles SET status='completed',revision=revision+1,updated=? WHERE id=?",(time.time(),pid))
+        self.event(c,pid,user,'completed','Đã thanh toán Sandbox và hoàn tất hồ sơ.')
+        self.notify(c,row['owner_id'],pid,'Thanh toán thành công. Hồ sơ đã hoàn tất.')
+        if row['assigned_id']:
+            self.notify(c,row['assigned_id'],pid,'Khách hàng đã thanh toán Sandbox và hoàn tất hồ sơ.')
+        return True
+
+    def payment_by_txn_ref(self,txn_ref):
+        with self.connection() as c:
+            row=c.execute('''SELECT profile_id,txn_ref,amount,status,expires_at,provider
+                             FROM payments WHERE txn_ref=?''',(txn_ref,)).fetchone()
+            return dict(row) if row else None
+
+    def demo_checkout_token(self,pid,user):
+        """Issue an opaque, transaction-scoped Sandbox link for the owner."""
+        with self.connection() as c:
+            c.execute('BEGIN IMMEDIATE')
+            profile=self._get(c,pid,user)
+            if user['role']!='customer' or profile['status']!='approved':
+                raise CaseError('Chỉ chủ hồ sơ đã duyệt mới được lấy mã QR.',403)
+            self._expire_pending_payments(c,pid,time.time())
+            payment=c.execute('SELECT * FROM payments WHERE profile_id=? ORDER BY created DESC LIMIT 1',(pid,)).fetchone()
+            if not payment or payment['provider']!='demo' or payment['status']!='pending' or payment['submit_revision']!=profile['revision']:
+                return None
+            token=payment['checkout_token'] or secrets.token_urlsafe(32)
+            if not payment['checkout_token']:
+                c.execute('UPDATE payments SET checkout_token=? WHERE id=?',(token,payment['id']))
+            return token
+
+    def demo_checkout(self,token,confirm=False):
+        """Read or confirm a single Sandbox payment, without exposing customer data."""
+        with self.connection() as c:
+            c.execute('BEGIN IMMEDIATE')
+            payment=c.execute("SELECT * FROM payments WHERE checkout_token=? AND provider='demo'",(token,)).fetchone()
+            if not payment:
+                raise CaseError('Không tìm thấy giao dịch.',404)
+            pid=payment['profile_id']
+            self._expire_pending_payments(c,pid,time.time())
+            payment=c.execute('SELECT * FROM payments WHERE id=?',(payment['id'],)).fetchone()
+            profile=c.execute('SELECT * FROM profiles WHERE id=?',(pid,)).fetchone()
+            status=payment['status']
+            if status=='pending' and (profile['status']!='approved' or profile['revision']!=payment['submit_revision'] or not payment['submit_agreed']):
+                status='expired'
+            if confirm and status=='pending':
+                now=time.time()
+                c.execute("UPDATE payments SET status='success',updated=? WHERE id=?",(now,payment['id']))
+                actor={'id':profile['owner_id'],'role':'customer'}
+                self.event(c,pid,actor,'payment_success','Thanh toán Sandbox thành công.')
+                self._complete_paid_profile(c,profile,actor)
+                status='success'
+            return {'profile_id':pid,'txn_ref':payment['txn_ref'],'amount':payment['amount'],
+                    'status':status,'expires_at':payment['expires_at']}
+
+    def update_payment(self,pid,txn_ref,status,transaction_no='',bank_code='',response_code='',pay_date='',provider='vnpay',actor=None):
+        with self.connection() as c:
+            c.execute('BEGIN IMMEDIATE')
+            now=time.time()
+            self._expire_pending_payments(c,pid,now)
+            row=c.execute('''SELECT p.*,pr.owner_id FROM payments p
+                             JOIN profiles pr ON pr.id=p.profile_id
+                             WHERE p.profile_id=? AND p.txn_ref=?''',(pid,txn_ref)).fetchone()
+            if not row:
+                raise CaseError('Không tìm thấy giao dịch thanh toán.',404)
+            if row['provider']!=provider:
+                raise CaseError('Phương thức thanh toán không khớp.',400)
+            if provider=='demo':
+                profile=self._get(c,pid,actor)
+                if actor['role']!='customer' or profile['status'] not in ('approved','completed'):
+                    raise CaseError('Không có quyền thanh toán hồ sơ này.',403)
+                if row['status']=='expired':
+                    # Commit the expired state; the client receives the latest detail and can retry.
+                    return False
+            if row['status'] in ('success','failed'):
+                return False
+            if row['status']=='expired' and (
+                status!='success' or not self._paid_before_expiry(row['expires_at'],pay_date)
+            ):
+                return False
+            c.execute('''UPDATE payments
+                         SET status=?,transaction_no=?,bank_code=?,response_code=?,pay_date=?,updated=?
+                         WHERE id=?''',
+                      (status,transaction_no,bank_code,response_code,pay_date,now,row['id']))
+            note='Thanh toán sandbox thành công.' if status=='success' else 'Thanh toán sandbox thất bại.'
+            c.execute('INSERT INTO events VALUES(?,?,?,?,?,?)',
+                      (uuid.uuid4().hex,pid,row['owner_id'],'payment_'+status,note,now))
+            if status=='success' and row['submit_agreed']:
+                current=c.execute('SELECT * FROM profiles WHERE id=?',(pid,)).fetchone()
+                if current['revision']==row['submit_revision'] and current['status']=='approved':
+                    self._complete_paid_profile(c,current,{'id':row['owner_id'],'role':'customer'})
+            return True
 
     def notifications(self,user):
         with self.connection() as c:

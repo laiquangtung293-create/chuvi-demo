@@ -1,6 +1,8 @@
 """Real HTTP/SQLite checks; biometric engines are explicitly mocked."""
 import json
+import os
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -21,6 +23,8 @@ PORTRAIT={'face_count':1,'pad_signal':True,'model_score':.8,'model':'test double
 class TestPortal(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        payment_env=patch.dict(os.environ,{'VNPAY_TMN_CODE':'<disabled>','VNPAY_HASH_SECRET':'<disabled>'})
+        payment_env.start();self.addCleanup(payment_env.stop)
         self.app=create_app(self.tmp.name);self.store=self.app.state.store
         self.a=self.client('customer_a');self.b=self.client('customer_b')
         self.staff=self.client('staff_a','staff');self.staff2=self.client('staff_b','staff')
@@ -64,7 +68,9 @@ class TestPortal(unittest.TestCase):
         self.assertEqual(r.json()['draft']['step'],3)
         self.assertEqual(self.cmd(self.a,pid,'continue_risk').status_code,200)
         self.assertEqual(self.cmd(self.a,pid,'read_safety_notice',agreed=True).status_code,200)
-        self.assertEqual(self.cmd(self.a,pid,'risk',answers=['Không']*7).status_code,200)
+        result=self.cmd(self.a,pid,'risk',answers=['Không']*7)
+        self.assertEqual(result.status_code,200)
+        self.assertFalse(result.json()['payment_required'])
         return pid
 
     def test_safety_notice_required_persistent_and_saved_in_snapshot(self):
@@ -201,6 +207,238 @@ class TestPortal(unittest.TestCase):
         self.assertEqual(guest.post('/api/login',json={'username':'valid','password':'wrong'}).status_code,401)
         self.assertEqual(self.a.post('/api/logout').status_code,200)
         self.assertEqual(self.a.get('/api/me').status_code,401)
+
+    def test_vnpay_sandbox_signature_amount_and_duplicate_callback(self):
+        import hashlib
+        import hmac
+        import vnpay
+        from urllib.parse import parse_qs, urlencode, urlparse
+        config={
+            'tmn_code':'TEST1234','hash_secret':'sandbox-secret',
+            'payment_url':'https://sandbox.vnpayment.vn/paymentv2/vpcpay.html',
+            'public_base_url':'https://demo.example','ipn_url':'',
+        }
+        url=vnpay.build_payment_url('CVTEST0001',10000,'127.0.0.1','https://demo.example',config)
+        parsed=parse_qs(urlparse(url).query)
+        params={key:values[0] for key,values in parsed.items()}
+        self.assertEqual(params['vnp_Amount'],'1000000')
+        self.assertTrue(vnpay.verify_callback(params,config['hash_secret']))
+        self.assertEqual(vnpay.encode_value('Thanh toan dich vu'),'Thanh+toan+dich+vu')
+        expected_data=urlencode(sorted(
+            (key,value) for key,value in params.items()
+            if key not in ('vnp_SecureHash','vnp_SecureHashType')
+        ))
+        expected_hash=hmac.new(
+            config['hash_secret'].encode(),expected_data.encode(),hashlib.sha512).hexdigest()
+        self.assertEqual(params['vnp_SecureHash'],expected_hash)
+        params['vnp_Amount']='2000000'
+        self.assertFalse(vnpay.verify_callback(params,config['hash_secret']))
+
+        pid=self.approved_for_payment()
+        actor=self.actor(self.a)
+        revision=self.store.get(pid,actor)['revision']
+        first=self.store.create_payment(pid,actor,revision,True)
+        second=self.store.create_payment(pid,actor,revision,True)
+        self.assertEqual(first['txn_ref'],second['txn_ref'])
+        self.assertTrue(self.store.update_payment(pid,first['txn_ref'],'success','TX123','NCB','00','20261203223500'))
+        self.assertFalse(self.store.update_payment(pid,first['txn_ref'],'success','TX123','NCB','00','20261203223500'))
+        with self.store.connection() as c:
+            count=c.execute("SELECT COUNT(*) FROM events WHERE profile_id=? AND kind='payment_success'",(pid,)).fetchone()[0]
+        self.assertEqual(count,1)
+
+    def approved_for_payment(self):
+        pid=self.complete()
+        self.assertEqual(self.cmd(self.a,pid,'submit',agreed=True).status_code,200)
+        self.assertEqual(self.cmd(self.staff,pid,'receive').status_code,200)
+        self.assertEqual(self.cmd(self.staff,pid,'approve',note='Đã xem xét hồ sơ').status_code,200)
+        self.assertEqual(self.a.get('/api/profiles/'+pid).json()['status'],'approved')
+        return pid
+
+    def test_successful_payment_completes_once_and_failed_payment_keeps_approved(self):
+        pid=self.approved_for_payment()
+        actor=self.actor(self.a)
+        revision=self.store.get(pid,actor)['revision']
+        failed=self.store.create_payment(pid,actor,revision,True)
+        self.assertTrue(self.store.update_payment(pid,failed['txn_ref'],'failed',response_code='24'))
+        self.assertEqual(self.store.get(pid,actor)['status'],'approved')
+
+        revision=self.store.get(pid,actor)['revision']
+        paid=self.store.create_payment(pid,actor,revision,True)
+        self.assertTrue(self.store.update_payment(pid,paid['txn_ref'],'success','TX123','NCB','00','20261204010000'))
+        self.assertFalse(self.store.update_payment(pid,paid['txn_ref'],'success','TX123','NCB','00','20261204010000'))
+        self.assertEqual(self.store.get(pid,actor)['status'],'completed')
+        with self.store.connection() as c:
+            submitted_events=c.execute(
+                "SELECT COUNT(*) FROM events WHERE profile_id=? AND kind='submitted'",(pid,)).fetchone()[0]
+            versions=c.execute(
+                "SELECT COUNT(*) FROM versions WHERE profile_id=?",(pid,)).fetchone()[0]
+        self.assertEqual(submitted_events,1)
+        self.assertEqual(versions,1)
+
+    def test_expired_payment_keeps_approved_and_retry_uses_new_transaction(self):
+        pid=self.approved_for_payment()
+        actor=self.actor(self.a)
+        revision=self.store.get(pid,actor)['revision']
+        first=self.store.create_payment(pid,actor,revision,True)
+        with self.store.connection() as c:
+            c.execute('UPDATE payments SET expires_at=? WHERE txn_ref=?',
+                      (time.time()-1,first['txn_ref']))
+
+        detail=self.store.detail(pid,actor)
+        self.assertEqual(detail['status'],'approved')
+        self.assertEqual(detail['payment']['status'],'expired')
+        with self.assertRaises(CaseError):
+            self.store.submit(pid,actor,revision,True)
+
+        retry=self.store.create_payment(pid,actor,revision,True)
+        self.assertNotEqual(retry['txn_ref'],first['txn_ref'])
+        self.assertEqual(retry['status'],'pending')
+        self.assertGreater(retry['expires_at'],time.time())
+
+    def test_payment_requires_approval_and_owner(self):
+        pid=self.complete()
+        actor=self.actor(self.a)
+        revision=self.store.get(pid,actor)['revision']
+        self.assertEqual(self.a.post(f'/api/profiles/{pid}/payment/demo',json={'revision':revision,'agreed':True}).status_code,403)
+        self.assertEqual(self.cmd(self.a,pid,'submit',agreed=True).status_code,200)
+        self.assertEqual(self.cmd(self.staff,pid,'receive').status_code,200)
+        self.assertEqual(self.cmd(self.staff,pid,'reject',note='Không đủ điều kiện').status_code,200)
+        revision=self.store.get(pid,actor)['revision']
+        self.assertEqual(self.a.post(f'/api/profiles/{pid}/payment/demo',json={'revision':revision,'agreed':True}).status_code,403)
+
+    def test_demo_payment_retry_and_complete(self):
+        pid=self.approved_for_payment()
+        actor=self.actor(self.a)
+        revision=self.store.get(pid,actor)['revision']
+        endpoint=f'/api/profiles/{pid}/payment/demo'
+        body={'revision':revision,'agreed':True}
+        self.assertEqual(self.staff.post(endpoint,json=body).status_code,403)
+        self.assertEqual(self.b.post(endpoint,json=body).status_code,404)
+        created=self.a.post(endpoint,json=body)
+        self.assertEqual(created.status_code,200,created.text)
+        txn=created.json()['payment']['txn_ref']
+        self.assertEqual(created.json()['payment']['provider'],'demo')
+        outcome={'txn_ref':txn,'outcome':'failed'}
+        self.assertEqual(self.b.post(endpoint+'/result',json=outcome).status_code,404)
+        self.assertEqual(self.a.post(endpoint+'/result',json=outcome).json()['status'],'approved')
+        retry=self.a.post(endpoint,json=body).json()
+        self.assertNotEqual(retry['payment']['txn_ref'],txn)
+        outcome={'txn_ref':retry['payment']['txn_ref'],'outcome':'success'}
+        self.assertEqual(self.a.post(endpoint+'/result',json=outcome).status_code,409)
+        from sandbox_checkout import create_checkout_app
+        from urllib.parse import urlparse
+        mobile=TestClient(create_checkout_app(self.store));self.addCleanup(mobile.close)
+        path=urlparse(self.a.get(endpoint+'/open',follow_redirects=False).headers['location']).path
+        form=mobile.get(path)
+        self.assertIn('Xác nhận thanh toán',form.text)
+        self.assertEqual(self.store.get(pid,actor)['status'],'approved')
+        completed=mobile.post(path)
+        self.assertIn('Thanh toán thành công',completed.text)
+        self.assertIn('Quay lại ChủVí',completed.text)
+        self.assertIn(f'href="http://127.0.0.1:7861/#/ho-so/{pid}"',completed.text)
+        self.assertEqual(self.store.get(pid,actor)['status'],'completed')
+        self.assertIn('Thanh toán thành công',mobile.post(path).text)
+        phone=mobile.get(path,headers={
+            'user-agent':'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148'
+        })
+        self.assertIn('quay lại ChủVí trên máy tính',phone.text)
+        self.assertNotIn(f'href="http://127.0.0.1:7861/#/ho-so/{pid}"',phone.text)
+        self.assertEqual(self.staff.get('/api/profiles/'+pid).json()['status'],'completed')
+
+    def test_demo_expired_result_returns_latest_status_and_retry(self):
+        pid=self.approved_for_payment()
+        rev=self.store.get(pid,self.actor(self.a))['revision']
+        endpoint=f'/api/profiles/{pid}/payment/demo'
+        body={'revision':rev,'agreed':True}
+        started=self.a.post(endpoint,json=body).json()['payment']
+        from urllib.parse import urlparse
+        from sandbox_checkout import create_checkout_app
+        mobile=TestClient(create_checkout_app(self.store));self.addCleanup(mobile.close)
+        path=urlparse(self.a.get(endpoint+'/open',follow_redirects=False).headers['location']).path
+        with self.store.connection() as c:
+            c.execute('UPDATE payments SET expires_at=? WHERE txn_ref=?',(time.time()-1,started['txn_ref']))
+        result=mobile.post(path)
+        self.assertIn('hết hạn',result.text)
+        self.assertEqual(self.store.get(pid,self.actor(self.a))['status'],'approved')
+        self.assertEqual(self.a.get('/api/profiles/'+pid).json()['payment']['status'],'expired')
+        latest=self.a.post(endpoint,json=body).json()['payment']
+        self.assertNotEqual(latest['txn_ref'],started['txn_ref'])
+        path=urlparse(self.a.get(endpoint+'/open',follow_redirects=False).headers['location']).path
+        self.assertIn('Thanh toán thành công',mobile.post(path).text)
+        self.assertEqual(self.store.get(pid,self.actor(self.a))['status'],'completed')
+
+    def test_demo_qr_is_non_transfer_and_owner_only(self):
+        import cv2
+        import numpy as np
+        pid=self.approved_for_payment()
+        endpoint=f'/api/profiles/{pid}/payment/demo/qr'
+        self.assertEqual(self.b.get(endpoint).status_code,404)
+        self.assertEqual(self.staff.get(endpoint).status_code,403)
+        self.assertEqual(self.a.get(endpoint).status_code,409)
+        revision=self.store.get(pid,self.actor(self.a))['revision']
+        self.a.post(f'/api/profiles/{pid}/payment/demo',json={'revision':revision,'agreed':True})
+        qr=self.a.get(endpoint)
+        self.assertEqual(qr.status_code,200)
+        self.assertEqual(qr.headers['content-type'],'image/png')
+        self.assertEqual(qr.headers['cache-control'],'no-store')
+        pixels=cv2.imdecode(np.frombuffer(qr.content,dtype=np.uint8),cv2.IMREAD_GRAYSCALE)
+        payload,_,_=cv2.QRCodeDetector().detectAndDecode(pixels)
+        self.assertTrue(payload.startswith('http://testserver/checkout/'))
+        self.assertEqual(payload,self.a.get(f'/api/profiles/{pid}/payment/demo/open',follow_redirects=False).headers['location'])
+        self.assertIn('ChủVí Bank',self.b.get(payload).text)
+        self.assertEqual(self.store.get(pid,self.actor(self.a))['status'],'approved')
+
+    def test_pending_payment_is_removed_with_profile(self):
+        pid=self.approved_for_payment()
+        actor=self.actor(self.a)
+        revision=self.store.get(pid,actor)['revision']
+        payment=self.store.create_payment(pid,actor,revision,True)
+        self.store.delete_profiles(actor,[{'id':pid,'revision':revision}])
+        self.assertIsNone(self.store.payment_by_txn_ref(payment['txn_ref']))
+
+    def test_vnpay_callback_completes_approved_and_ipn_retry_is_idempotent(self):
+        import hashlib
+        import hmac
+        import vnpay
+        config=self.app.state.payment_config
+        config.update({
+            'enabled':True,'tmn_code':'TEST1234','hash_secret':'sandbox-secret',
+            'payment_url':'https://sandbox.vnpayment.vn/paymentv2/vpcpay.html',
+            'public_base_url':'http://testserver','ipn_url':'',
+        })
+        pid=self.approved_for_payment()
+        revision=self.store.get(pid,self.actor(self.a))['revision']
+        created=self.a.post(f'/api/profiles/{pid}/payment/vnpay',
+                            json={'revision':revision,'agreed':True})
+        self.assertEqual(created.status_code,200,created.text)
+        from urllib.parse import parse_qs, urlparse
+        params={key:values[0] for key,values in parse_qs(
+            urlparse(created.json()['redirect_url']).query).items()}
+        params.update({
+            'vnp_ResponseCode':'00','vnp_TransactionStatus':'00',
+            'vnp_TransactionNo':'TX123','vnp_BankCode':'NCB',
+            'vnp_PayDate':'20261204010000',
+        })
+        hash_data='&'.join(
+            f'{key}={vnpay.encode_value(value)}'
+            for key,value in sorted(params.items())
+            if key not in ('vnp_SecureHash','vnp_SecureHashType')
+        )
+        params['vnp_SecureHash']=hmac.new(
+            b'sandbox-secret',hash_data.encode(),hashlib.sha512).hexdigest()
+
+        returned=self.a.get('/api/payments/vnpay/return',params=params,follow_redirects=False)
+        self.assertEqual(returned.status_code,307)
+        self.assertEqual(self.store.get(pid,self.actor(self.a))['status'],'completed')
+        retried=self.a.get('/api/payments/vnpay/ipn',params=params)
+        self.assertEqual(retried.json()['RspCode'],'00')
+        with self.store.connection() as c:
+            submitted=c.execute(
+                "SELECT COUNT(*) FROM events WHERE profile_id=? AND kind='submitted'",(pid,)).fetchone()[0]
+            paid=c.execute(
+                "SELECT COUNT(*) FROM events WHERE profile_id=? AND kind='payment_success'",(pid,)).fetchone()[0]
+        self.assertEqual(submitted,1)
+        self.assertEqual(paid,1)
 
     def test_login_throttled(self):
         c=TestClient(self.app);self.addCleanup(c.close)
@@ -434,13 +672,13 @@ class TestPortal(unittest.TestCase):
         self.assertEqual(result['acknowledgement']['action'],'withdraw')
         self.assertEqual(result['acknowledgement']['level'],'Cao')
 
-    def test_staff_queue_prioritizes_high_risk(self):
+    def test_staff_queue_sorts_newest_first_regardless_of_risk(self):
         high=self.complete()
         self.cmd(self.a,high,'risk',answers=['Không']*3+['Có']+['Không']*3)
         self.cmd(self.a,high,'submit',agreed=True)
         low=self.submitted()
         queue=self.staff.get('/api/profiles').json()['profiles']
-        self.assertEqual([r['id'] for r in queue],[high,low])
+        self.assertEqual([r['id'] for r in queue],[low,high])
 
     def test_new_profile_visible_only_after_explicit_save_or_submit(self):
         pid=self.new()

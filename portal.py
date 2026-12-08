@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Literal
 from fastapi import FastAPI, Request, Query
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from case_store import CaseStore, CaseError, STATUSES
 from chat_store import ChatStore
@@ -17,9 +17,25 @@ from call_store import CallStore
 import workflow as flow
 import risk_rules
 import staff_reports
+import vnpay
+import sandbox_checkout
 
 ROOT=Path(__file__).resolve().parent
 DATA=Path(os.environ.get('CHUVI_DATA_DIR',str(ROOT/'private_data'))).resolve()
+
+def load_env_file():
+    env_file=ROOT/'.env'
+    if not env_file.is_file():
+        return
+    for raw in env_file.read_text(encoding='utf-8').splitlines():
+        line=raw.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key,value=line.split('=',1)
+        key=key.strip()
+        value=value.strip().strip('"').strip("'")
+        if key and (key not in os.environ or not os.environ[key].strip()):
+            os.environ[key]=value
 
 class Credentials(BaseModel):
     model_config=ConfigDict(extra='forbid')
@@ -96,7 +112,20 @@ class CallSignal(CallDevice):
             raise ValueError('Invalid session description')
         return self
 
-def create_app(data_dir=None):
+class PaymentRequest(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    revision: int=Field(ge=0)
+    agreed: bool
+
+class DemoPaymentResult(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    txn_ref: str=Field(min_length=1,max_length=80)
+    outcome: Literal['success','failed']
+
+def create_app(data_dir=None,portal_port=7861):
+    load_env_file()
+    payment_config=vnpay.load_config()
+    print('VNPay Sandbox: '+('enabled' if payment_config['enabled'] else 'disabled'),flush=True)
     folder=Path(data_dir or DATA).resolve()
     store=CaseStore(folder/'chuvi.sqlite3')
     chats=ChatStore(store)
@@ -105,6 +134,11 @@ def create_app(data_dir=None):
     uploads.mkdir(exist_ok=True)
     app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
     app.state.store=store
+    app.state.payment_config=payment_config
+    app.state.checkout_base_url=None
+    app.state.portal_base_url=f'http://127.0.0.1:{portal_port}'
+    app.include_router(sandbox_checkout.checkout_router(
+        store,lambda: not payment_config['enabled'],app.state.portal_base_url))
     app.state.ice_servers=json.loads(os.environ.get('CHUVI_ICE_SERVERS','[{"urls":"stun:stun.l.google.com:19302"}]'))
     engine_lock=threading.RLock()
     def warmup_identity():
@@ -133,14 +167,16 @@ def create_app(data_dir=None):
         if request.method not in ('GET','HEAD','OPTIONS'):
             origin=request.headers.get('origin')
             expected=str(request.base_url).rstrip('/')
-            if (origin and origin!=expected) or request.headers.get('sec-fetch-site')=='cross-site':
+            checkout_form=request.url.path.startswith('/checkout/') and origin=='null'
+            if (origin and origin!=expected and not checkout_form) or request.headers.get('sec-fetch-site')=='cross-site':
                 return JSONResponse({'error':'Yêu cầu không cùng nguồn.'},status_code=403)
         response=await call_next(request)
         response.headers['Cache-Control']='no-store'
         response.headers['X-Content-Type-Options']='nosniff'
         response.headers['Referrer-Policy']='no-referrer'
         response.headers['X-Frame-Options']='DENY'
-        response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'"
+        if 'Content-Security-Policy' not in response.headers:
+            response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'"
         return response
 
     def user(request):
@@ -207,8 +243,9 @@ def create_app(data_dir=None):
 
     @app.get('/api/staff/report.csv')
     def staff_csv(request:Request,q:str=Query(default='',max_length=120),
-                  status:str='',risk:str=''):
-        content=staff_reports.csv_report(store,user(request),q,status,risk)
+                  status:str='',risk:str='',date_from:str=Query(default='',max_length=10),
+                  date_to:str=Query(default='',max_length=10)):
+        content=staff_reports.csv_report(store,user(request),q,status,risk,date_from,date_to)
         return Response(content,media_type='text/csv; charset=utf-8',headers={
             'Content-Disposition':'attachment; filename="chuvi-ho-so.csv"',
             'Cache-Control':'no-store'})
@@ -279,9 +316,116 @@ def create_app(data_dir=None):
         remove_assets(files)
         return {'deleted':[p.id for p in body.profiles]}
 
+    def profile_detail(pid,actor):
+        result=store.detail(pid,actor)
+        result['payment_required']=result['status']=='approved'
+        result['payment_mode']='vnpay' if payment_config['enabled'] else 'demo'
+        return result
+
     @app.get('/api/profiles/{pid}')
     def detail(pid:str,request:Request):
-        return store.detail(pid,user(request))
+        return profile_detail(pid,user(request))
+
+    @app.post('/api/profiles/{pid}/payment/vnpay')
+    def create_vnpay_payment(pid:str,body:PaymentRequest,request:Request):
+        actor=user(request)
+        if not payment_config['enabled']:
+            raise CaseError('Thanh toán sandbox chưa được cấu hình.',503)
+        payment=store.create_payment(pid,actor,body.revision,body.agreed)
+        if payment['status']=='success':
+            return {'profile':profile_detail(pid,actor),'payment':{'status':'success'}}
+        public_base=payment_config['public_base_url'] or str(request.base_url).rstrip('/')
+        ip_addr=request.client.host if request.client else '127.0.0.1'
+        redirect_url=vnpay.build_payment_url(
+            payment['txn_ref'],payment['amount'],ip_addr,public_base,payment_config,
+            payment['expires_at'])
+        return {'redirect_url':redirect_url,
+                'payment':{'txn_ref':payment['txn_ref'],'amount':payment['amount'],
+                           'status':payment['status'],'expires_at':payment['expires_at']}}
+
+    @app.post('/api/profiles/{pid}/payment/demo')
+    def create_demo_payment(pid:str,body:PaymentRequest,request:Request):
+        actor=user(request)
+        if payment_config['enabled']:
+            raise CaseError('Hãy sử dụng VNPay Sandbox.',409)
+        store.create_payment(pid,actor,body.revision,body.agreed,'demo')
+        return profile_detail(pid,actor)
+
+    def demo_checkout_url(pid,request):
+        actor=user(request)
+        if payment_config['enabled']:
+            raise CaseError('Mã QR do VNPay Sandbox cung cấp.',409)
+        token=store.demo_checkout_token(pid,actor)
+        if not token:
+            raise CaseError('Hãy bắt đầu giao dịch hoặc tạo mã QR mới.',409)
+        base=app.state.checkout_base_url or str(request.base_url).rstrip('/')
+        return base+'/checkout/'+token
+
+    @app.get('/api/profiles/{pid}/payment/demo/open')
+    def open_demo_checkout(pid:str,request:Request):
+        return RedirectResponse(demo_checkout_url(pid,request))
+
+    @app.get('/api/profiles/{pid}/payment/demo/qr')
+    def demo_payment_qr(pid:str,request:Request):
+        import io
+        import qrcode
+        # The QR opens only the Sandbox checkout page, never a real transfer.
+        payload=demo_checkout_url(pid,request)
+        output=io.BytesIO()
+        qrcode.make(payload,error_correction=qrcode.constants.ERROR_CORRECT_L,box_size=10,border=4).save(output,format='PNG')
+        return Response(output.getvalue(),media_type='image/png',headers={'Cache-Control':'no-store'})
+
+    @app.post('/api/profiles/{pid}/payment/demo/result')
+    def demo_payment_result(pid:str,body:DemoPaymentResult,request:Request):
+        actor=user(request)
+        if payment_config['enabled']:
+            raise CaseError('Hãy sử dụng VNPay Sandbox.',409)
+        if body.outcome!='failed':
+            raise CaseError('Vui lòng xác nhận giao dịch trên trang thanh toán mở từ mã QR.',409)
+        store.update_payment(pid,body.txn_ref,body.outcome,provider='demo',actor=actor)
+        return profile_detail(pid,actor)
+
+    @app.get('/api/payments/vnpay/return')
+    def vnpay_return(request:Request):
+        params=dict(request.query_params)
+        if not payment_config['enabled'] or not vnpay.verify_callback(params,payment_config['hash_secret']):
+            raise CaseError('Chữ ký VNPay sandbox không hợp lệ.',400)
+        txn_ref=params.get('vnp_TxnRef','')
+        payment=store.payment_by_txn_ref(txn_ref)
+        if not payment or payment['provider']!='vnpay':
+            raise CaseError('Không tìm thấy giao dịch sandbox.',404)
+        if params.get('vnp_Amount') != str(payment['amount']*100):
+            raise CaseError('Số tiền thanh toán không khớp.',400)
+        success=(params.get('vnp_ResponseCode')=='00'
+                 and params.get('vnp_TransactionStatus','00')=='00')
+        store.update_payment(payment['profile_id'],txn_ref,
+                             'success' if success else 'failed',
+                             params.get('vnp_TransactionNo',''),
+                             params.get('vnp_BankCode',''),
+                             params.get('vnp_ResponseCode',''),
+                             params.get('vnp_PayDate',''))
+        return RedirectResponse(url=f'/#/ho-so/{payment["profile_id"]}')
+
+    @app.get('/api/payments/vnpay/ipn')
+    def vnpay_ipn(request:Request):
+        params=dict(request.query_params)
+        txn_ref=params.get('vnp_TxnRef','')
+        payment=store.payment_by_txn_ref(txn_ref)
+        if not payment or payment['provider']!='vnpay':
+            return JSONResponse({'RspCode':'01','Message':'Order not found'})
+        if not payment_config['enabled'] or not vnpay.verify_callback(params,payment_config['hash_secret']):
+            return JSONResponse({'RspCode':'97','Message':'Invalid signature'})
+        if params.get('vnp_Amount') != str(payment['amount']*100):
+            return JSONResponse({'RspCode':'04','Message':'Invalid amount'})
+        success=(params.get('vnp_ResponseCode')=='00'
+                 and params.get('vnp_TransactionStatus','00')=='00')
+        store.update_payment(payment['profile_id'],txn_ref,
+                             'success' if success else 'failed',
+                             params.get('vnp_TransactionNo',''),
+                             params.get('vnp_BankCode',''),
+                             params.get('vnp_ResponseCode',''),
+                             params.get('vnp_PayDate',''))
+        return JSONResponse({'RspCode':'00','Message':'Confirm Success'})
 
     @app.post('/api/profiles/{pid}/action')
     def command(pid:str,body:Command,request:Request):
@@ -316,7 +460,7 @@ def create_app(data_dir=None):
             else:
                 raise CaseError('Thao tác không hợp lệ.')
             store.save_state(pid,actor,body.revision,state)
-        return store.detail(pid,actor)
+        return profile_detail(pid,actor)
 
     @app.get('/api/profiles/{pid}/document-preview/{side}')
     def document_preview(pid:str,side:str,request:Request):
@@ -352,7 +496,7 @@ def create_app(data_dir=None):
         state['document']={'status':'incomplete','fields':{},'rows':[],
                            **{key:previous[key] for key in (other,other+'_preview') if previous.get(key)}}
         store.save_state(pid,actor,body.revision,state)
-        return store.detail(pid,actor)
+        return profile_detail(pid,actor)
 
     def stored_document_image(state,side,pid):
         value=(state.get('document') or {}).get(side)
@@ -455,7 +599,7 @@ def create_app(data_dir=None):
             raise CaseError('Bước xử lý không hợp lệ.')
         result=await run_in_threadpool(process)
         store.save_state(pid,actor,revision,result)
-        return store.detail(pid,actor)
+        return profile_detail(pid,actor)
 
     @app.get('/api/notifications')
     def notifications(request:Request):
@@ -553,7 +697,25 @@ def main():
                     time.sleep(.5)
         threading.Thread(target=open_when_ready,daemon=True).start()
     print(f'Mở ChủVí tại http://127.0.0.1:{args.port}',flush=True)
-    app=create_app()
+    app=create_app(portal_port=args.port)
+    if not app.state.payment_config['enabled']:
+        # A dedicated, token-only checkout listener allows a phone on the same
+        # private network to scan the QR without exposing the main portal.
+        lan=sandbox_checkout.lan_address()
+        checkout_port=args.port+1 if args.port<65535 else args.port-1
+        if lan!='127.0.0.1':
+            checkout_app=sandbox_checkout.create_checkout_app(
+                app.state.store,app.state.portal_base_url)
+            checkout_server=uvicorn.Server(uvicorn.Config(checkout_app,host=lan,port=checkout_port,access_log=False,log_level='warning'))
+            threading.Thread(target=checkout_server.run,name='sandbox-checkout',daemon=True).start()
+            for _ in range(40):
+                if checkout_server.started:break
+                time.sleep(.05)
+            if checkout_server.started:
+                app.state.checkout_base_url=f'http://{lan}:{checkout_port}'
+                print('Sandbox checkout: '+app.state.checkout_base_url,flush=True)
+            else:
+                print('Sandbox checkout: LAN unavailable; using localhost.',flush=True)
     threading.Thread(target=app.state.warmup_identity,name='identity-warmup',daemon=True).start()
     uvicorn.run(app,host='127.0.0.1',port=args.port)
 
